@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from .logic import RACK_SLOTS
+
 REGISTER_EXAMPLE = {
     "umbrella_no": "U007",
     "features": {"伞柄颜色": "蓝", "伞面颜色": "藏青", "伞型": "折叠", "品牌": "天堂"},
@@ -13,6 +15,7 @@ RETURN_EXAMPLE = {
     "umbrella_no": "U003",
     "answers": {"伞柄颜色": "黑", "伞面颜色": "藏青", "伞型": "长柄", "品牌": "蕉下"},
 }
+SHELVING_EXAMPLE = {"umbrella_nos": ["U007", "U008", "U009"]}
 
 
 class UmbrellaIn(BaseModel):
@@ -34,6 +37,7 @@ class UmbrellaOut(BaseModel):
     umbrella_no: str
     features: dict[str, str]
     status: str
+    slot: int | None = Field(default=None, description=f"当前格号（1..{RACK_SLOTS}）；未上架为 null")
     created_at: str
     updated_at: str
 
@@ -80,3 +84,39 @@ class ReturnOut(BaseModel):
     answers: dict[str, str]
     matched_count: int
     returned_at: str
+
+
+# ---- 伞架批量上架 ----
+
+
+class ShelvingIn(BaseModel):
+    umbrella_nos: list[str] = Field(
+        min_length=1,
+        examples=[SHELVING_EXAMPLE["umbrella_nos"]],
+        description="待上架伞号；须均已登记、待领（unclaimed）且尚未上架",
+    )
+
+
+class ShelvedItem(BaseModel):
+    slot: int = Field(description=f"格号 1..{RACK_SLOTS}")
+    umbrella_no: str
+
+
+class ShelvingOut(BaseModel):
+    shelved: list[ShelvedItem] = Field(description="本批落位结果，按格号升序")
+    occupied_slots: int = Field(description="入账后架上已占用的格数")
+    free_slots: int = Field(description="入账后剩余空格数")
+
+
+class RackSlot(BaseModel):
+    slot: int
+    umbrella_no: str | None
+    status: str | None = Field(default=None, description="该格有伞时的领取状态")
+    features: dict[str, str] = Field(default_factory=dict)
+
+
+class RackOut(BaseModel):
+    total_slots: int
+    occupied_slots: int
+    free_slots: int
+    slots: list[RackSlot]

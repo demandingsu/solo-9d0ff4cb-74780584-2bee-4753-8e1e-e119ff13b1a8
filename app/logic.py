@@ -15,12 +15,16 @@ from typing import Any
 #: 发还通过所需的最少吻合项数
 MIN_MATCHES = 2
 
+#: 伞架格数（一排 12 格，格号 1..RACK_SLOTS）
+RACK_SLOTS = 12
+
 
 @dataclass
 class Umbrella:
     umbrella_no: str
     features: dict[str, str]
     status: str = "unclaimed"  # unclaimed | claimed
+    slot: int | None = None    # 已上架的格号；未上架为 None
 
 
 def normalize_features(raw: dict[str, Any] | None) -> dict[str, str]:
@@ -166,3 +170,165 @@ def evaluate_return(
             f"仅 {matched} 项吻合，不足 {MIN_MATCHES} 项，不能发还。", umbrella_no, matched, candidate_nos,
         )
     return ReturnDecision(True, None, "核对通过，准予发还。", umbrella_no, matched, candidate_nos)
+
+
+# ---------------------------------------------------------------------------
+# 伞架批量上架
+#
+# 规则：两把伞放入相邻格时，至少有一项「双方都登记且取值不同」的特征。
+# 任一方缺登该项，或双方取值相同，都不算区分项。整批能一次排下才登记格号，
+# 无解则不改动任何占位（由调用方保证不写库）。
+# ---------------------------------------------------------------------------
+
+
+def distinguishable(features_a: dict[str, str], features_b: dict[str, str]) -> bool:
+    """相邻两把伞能否区分：存在一项双方都登记且取值不同的特征。"""
+    return any(
+        key in features_b and features_a[key] != features_b[key]
+        for key in features_a
+    )
+
+
+def _ordered_batch(umbrellas: list[Umbrella]) -> list[Umbrella]:
+    """待上架伞按伞号定序，保证求解结果可复现、便于测试断言。"""
+    return sorted(umbrellas, key=lambda u: u.umbrella_no)
+
+
+def greedy_first_fit(
+    batch: list[Umbrella], occupied: dict[int, Umbrella]
+) -> dict[str, int] | None:
+    """对照用：严格按格号顺序取空格、按伞号顺序放伞的贪心。
+
+    每把伞放进第一个「与左右邻居都可区分」的空格；放不下立即失败。
+    贪心可能错过可行解——回溯求解器才是正式排位算法，本函数用于演示
+    「有解、但按空格顺序摆不下」的情形和单元测试对照。
+    """
+    placement: dict[str, int] = {}
+    free_slots = sorted(s for s in range(1, RACK_SLOTS + 1) if s not in occupied)
+
+    def fits(slot: int, umbrella: Umbrella) -> bool:
+        for neighbor_slot in (slot - 1, slot + 1):
+            neighbor = occupied.get(neighbor_slot)
+            if neighbor is None:
+                continue
+            if not distinguishable(umbrella.features, neighbor.features):
+                return False
+        return True
+
+    for umbrella in _ordered_batch(batch):
+        chosen = None
+        for slot in free_slots:
+            if slot in placement.values():
+                continue
+            if fits(slot, umbrella):
+                chosen = slot
+                break
+        if chosen is None:
+            return None
+        placement[umbrella.umbrella_no] = chosen
+        # 已占格含本批已落位的伞，供后续伞做邻居检查
+        occupied = {**occupied, chosen: umbrella}
+    return placement
+
+
+def solve_placement(
+    batch: list[Umbrella], occupied: dict[int, Umbrella]
+) -> dict[str, int] | None:
+    """回溯求解整批排位：返回 {伞号: 格号}；无解返回 None。
+
+    逐把伞尝试每个空格，只接受与当前左右邻居都可区分的格；走不通就回退。
+    架上原占位（occupied）保持不动。三项剪枝保证 12 格规模下快速收敛：
+
+    - MRV：每步选可行格最少的待放伞；
+    - 前向检查：任一待放伞已无可行格立即回退；
+    - 失败状态记忆化：状态只取决于「本批已占格上的特征」与「剩余伞的特征多重集」，
+      同特征伞互换不重复搜索。
+    """
+    ordered = _ordered_batch(batch)
+    free_slots = sorted(s for s in range(1, RACK_SLOTS + 1) if s not in occupied)
+    if len(ordered) > len(free_slots):
+        return None
+
+    fixed_slots = set(occupied)
+    current = dict(occupied)  # 叠加本批已落位的伞
+    placement: dict[str, int] = {}
+    failed: set[tuple] = set()
+
+    def fsig(features: dict[str, str]) -> tuple:
+        return tuple(sorted(features.items()))
+
+    def feasible_slots(umbrella: Umbrella) -> list[int]:
+        slots = []
+        for slot in free_slots:
+            if slot in current:
+                continue
+            left = current.get(slot - 1)
+            right = current.get(slot + 1)
+            if left is not None and not distinguishable(umbrella.features, left.features):
+                continue
+            if right is not None and not distinguishable(umbrella.features, right.features):
+                continue
+            slots.append(slot)
+        return slots
+
+    def state_key() -> tuple:
+        placed = tuple(
+            sorted((slot, fsig(current[slot].features)) for slot in current if slot not in fixed_slots)
+        )
+        remaining = tuple(
+            sorted(fsig(u.features) for u in ordered if u.umbrella_no not in placement)
+        )
+        return placed, remaining
+
+    def backtrack() -> bool:
+        if len(placement) == len(ordered):
+            return True
+        key = state_key()
+        if key in failed:
+            return False
+
+        # MRV：可行格最少的待放伞优先；并列按伞号定序
+        options: list[tuple[int, str, list[int], Umbrella]] = []
+        for umbrella in ordered:
+            if umbrella.umbrella_no in placement:
+                continue
+            slots = feasible_slots(umbrella)
+            if not slots:  # 前向检查
+                failed.add(key)
+                return False
+            options.append((len(slots), umbrella.umbrella_no, slots, umbrella))
+        options.sort(key=lambda item: (item[0], item[1]))
+        _, _, slots, umbrella = options[0]
+
+        for slot in slots:
+            current[slot] = umbrella
+            placement[umbrella.umbrella_no] = slot
+            if backtrack():
+                return True
+            del current[slot]
+            del placement[umbrella.umbrella_no]
+
+        failed.add(key)
+        return False
+
+    return dict(placement) if backtrack() else None
+
+
+def validate_layout(occupied: dict[int, Umbrella]) -> list[dict[str, str]]:
+    """提交前按最新登记复核整架布局，返回所有不可区分的相邻伞对。
+
+    空列表表示布局合法。用于入账时确认并发改动没有让相邻两把伞变得无法区分。
+    """
+    conflicts: list[dict[str, str]] = []
+    for slot in range(1, RACK_SLOTS):
+        left, right = occupied.get(slot), occupied.get(slot + 1)
+        if left is not None and right is not None and not distinguishable(
+            left.features, right.features
+        ):
+            conflicts.append({
+                "slot_a": slot,
+                "umbrella_a": left.umbrella_no,
+                "slot_b": slot + 1,
+                "umbrella_b": right.umbrella_no,
+            })
+    return conflicts
