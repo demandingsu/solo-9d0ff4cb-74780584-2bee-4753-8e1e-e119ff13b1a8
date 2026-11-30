@@ -1,0 +1,14 @@
+services:
+  lostfound:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      UMBRELLA_DB: /data/umbrellas.db   # SQLite 路径
+      UMBRELLA_SEED: "1"                # 库为空时写入样例伞，置 "0" 关闭
+    volumes:
+      - umbrella-data:/data             # 登记与发还状态持久化
+    restart: unless-stopped
+
+volumes:
+  umbrella-data:
